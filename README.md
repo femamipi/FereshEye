@@ -292,3 +292,4 @@ Epic 1 establishes the project foundation: repository structure, environment con
 The PostgreSQL/PostGIS schema lives in `packages/db`. Use `npm run migrate --workspace @eagleeye/db` and `npm run seed --workspace @eagleeye/db` with `DATABASE_URL` to initialize a disposable local database. Live database integration tests are required in CI and opt-in locally with `RUN_DB_INTEGRATION=1`. The database package documents required snapshot refresh, raw-record partition, tenant RLS, and append-only audit operations.
 # FereshEye
 # FereshEye
+# FereshEye
