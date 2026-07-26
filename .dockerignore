@@ -1,0 +1,12 @@
+.git
+.env
+**/dist
+**/node_modules
+coverage
+npm-debug.log*
+*.dump
+*.dump.sha256
+eagleeye-sbom.cdx.json
+**/.terraform
+*.tfstate
+*.tfvars

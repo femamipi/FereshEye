@@ -1,0 +1,37 @@
+{
+  "name": "eagleeye-ai-distressed-property-hunting",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI-powered real estate acquisition platform for professional investors.",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace @eagleeye/api",
+    "dev:api": "npm run dev --workspace @eagleeye/api",
+    "dev:web": "npm run dev --workspace @eagleeye/web",
+    "build": "npm run build --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present",
+    "format": "prettier --check .",
+    "format:write": "prettier --write .",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "test:live": "npm run test:live --workspace @eagleeye/db && npm run test:live --workspace @eagleeye/acquisition && npm run test:live --workspace @eagleeye/normalization && npm run test:live --workspace @eagleeye/orchestration && npm run test:live --workspace @eagleeye/gis && npm run test:live --workspace @eagleeye/search && npm run test:live --workspace @eagleeye/ml && npm run test:live --workspace @eagleeye/agent && npm run test:live --workspace @eagleeye/api",
+    "security:audit": "npm audit --audit-level=high",
+    "verify": "npm run format && npm run lint && npm run typecheck && npm test && npm run build && npm run security:audit"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "eslint": "10.8.0",
+    "eslint-config-prettier": "10.1.8",
+    "globals": "16.4.0",
+    "prettier": "^3.3.3",
+    "typescript-eslint": "8.65.0",
+    "typescript": "^5.5.4"
+  }
+}

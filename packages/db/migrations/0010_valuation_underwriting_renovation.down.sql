@@ -1,0 +1,1 @@
+DROP TABLE IF EXISTS insurance_claim_indicators, insurance_estimates, permits, renovation_line_items, renovation_projects, rent_estimates, underwriting_scenarios, comparable_sales, comparable_sales_sets, valuations, ml_feature_snapshots, ml_model_versions, ml_models CASCADE;

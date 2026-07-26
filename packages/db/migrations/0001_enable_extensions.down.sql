@@ -1,0 +1,2 @@
+-- Extensions are intentionally not dropped on rollback because later objects may depend on them.
+-- A full environment teardown should recreate the database instead.

@@ -1,0 +1,35 @@
+{
+  "annotations": { "list": [] },
+  "editable": false,
+  "panels": [
+    {
+      "type": "stat",
+      "title": "API availability",
+      "targets": [{ "expr": "avg_over_time(up{job=\"eagleeye-api\"}[5m])" }],
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 0 }
+    },
+    {
+      "type": "timeseries",
+      "title": "API request rate",
+      "targets": [{ "expr": "sum by (status_class) (rate(eagleeye_api_http_requests_total[5m]))" }],
+      "gridPos": { "h": 8, "w": 9, "x": 6, "y": 0 }
+    },
+    {
+      "type": "timeseries",
+      "title": "API p95 latency",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(eagleeye_api_http_request_duration_seconds_bucket[5m])))"
+        }
+      ],
+      "gridPos": { "h": 8, "w": 9, "x": 15, "y": 0 }
+    }
+  ],
+  "schemaVersion": 39,
+  "tags": ["eagleeye", "production"],
+  "templating": { "list": [] },
+  "time": { "from": "now-6h", "to": "now" },
+  "title": "EagleEye Service Overview",
+  "uid": "eagleeye-overview",
+  "version": 1
+}

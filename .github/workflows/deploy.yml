@@ -1,0 +1,329 @@
+name: Deploy
+run-name: Deploy ${{ inputs.environment }} ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Approved GitHub deployment environment
+        required: true
+        type: choice
+        options: [staging, production]
+      confirm:
+        description: Type DEPLOY to confirm
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+  actions: read
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: inputs.confirm == 'DEPLOY'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 90
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      TF_IN_AUTOMATION: 'true'
+      TF_INPUT: 'false'
+      TF_VAR_environment: ${{ inputs.environment }}
+      TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+      TF_VAR_app_domain: ${{ vars.APP_DOMAIN }}
+      TF_VAR_api_domain: ${{ vars.API_DOMAIN }}
+      TF_VAR_hosted_zone_id: ${{ vars.HOSTED_ZONE_ID }}
+      TF_VAR_operations_alert_email: ${{ vars.OPERATIONS_ALERT_EMAIL }}
+      TF_VAR_certificate_arn: ${{ vars.API_CERTIFICATE_ARN }}
+      TF_VAR_cloudfront_certificate_arn: ${{ vars.WEB_CERTIFICATE_ARN }}
+      TF_VAR_oidc_issuer_url: ${{ vars.OIDC_ISSUER_URL }}
+      TF_VAR_oidc_jwks_url: ${{ vars.OIDC_JWKS_URL }}
+      TF_VAR_oidc_audience: ${{ vars.OIDC_AUDIENCE }}
+      TF_VAR_api_database_url_secret_arn: ${{ secrets.API_DATABASE_URL_SECRET_ARN }}
+      TF_VAR_worker_database_url_secret_arn: ${{ secrets.WORKER_DATABASE_URL_SECRET_ARN }}
+      TF_VAR_search_database_url_secret_arn: ${{ secrets.SEARCH_DATABASE_URL_SECRET_ARN }}
+      TF_VAR_migration_database_url_secret_arn: ${{ secrets.MIGRATION_DATABASE_URL_SECRET_ARN }}
+      TF_VAR_queue_url_secret_arn: ${{ secrets.QUEUE_URL_SECRET_ARN }}
+      TF_VAR_search_cursor_secret_arn: ${{ secrets.SEARCH_CURSOR_SECRET_ARN }}
+      TF_VAR_metrics_token_secret_arn: ${{ secrets.METRICS_TOKEN_SECRET_ARN }}
+      TF_VAR_redis_auth_token: ${{ secrets.REDIS_AUTH_TOKEN }}
+      TF_VAR_mq_username: ${{ secrets.MQ_USERNAME }}
+      TF_VAR_mq_password: ${{ secrets.MQ_PASSWORD }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require a successful CI run for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          conclusion="$(gh run list --workflow CI --commit "${GITHUB_SHA}" \
+            --json conclusion --jq '.[0].conclusion')"
+          test "${conclusion}" = "success"
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push immutable service images
+        shell: bash
+        run: |
+          set -euo pipefail
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          registry="${account}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          for spec in \
+            "api:Dockerfile.api" \
+            "worker:Dockerfile.worker" \
+            "search-worker:Dockerfile.search-worker" \
+            "migrations:Dockerfile.migrations"
+          do
+            service="${spec%%:*}"
+            dockerfile="${spec#*:}"
+            repository="${registry}/eagleeye-${service}"
+            docker buildx build --platform linux/arm64 \
+              --provenance=false \
+              --file "${dockerfile}" --tag "${repository}:${GITHUB_SHA}" --push .
+            digest="$(aws ecr describe-images \
+              --repository-name "eagleeye-${service}" \
+              --image-ids imageTag="${GITHUB_SHA}" \
+              --query 'imageDetails[0].imageDigest' --output text)"
+            aws ecr wait image-scan-complete \
+              --repository-name "eagleeye-${service}" \
+              --image-id imageDigest="${digest}"
+            critical="$(aws ecr describe-image-scan-findings \
+              --repository-name "eagleeye-${service}" \
+              --image-id imageDigest="${digest}" \
+              --query 'imageScanFindings.findingSeverityCounts.CRITICAL' --output text)"
+            high="$(aws ecr describe-image-scan-findings \
+              --repository-name "eagleeye-${service}" \
+              --image-id imageDigest="${digest}" \
+              --query 'imageScanFindings.findingSeverityCounts.HIGH' --output text)"
+            [[ "${critical}" = "None" ]] && critical=0
+            [[ "${high}" = "None" ]] && high=0
+            if (( critical > 0 || high > 0 )); then
+              echo "::error::eagleeye-${service} has ${critical} critical and ${high} high findings"
+              exit 1
+            fi
+            if [[ "${service}" = "migrations" ]]; then
+              variable_name="migration_image"
+            else
+              variable_name="$(printf '%s_image' "${service}" | tr '-' '_')"
+            fi
+            printf 'TF_VAR_%s=%s@%s\n' "${variable_name}" "${repository}" "${digest}" >>"${GITHUB_ENV}"
+          done
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Initialize and validate infrastructure
+        working-directory: infra/terraform
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ vars.TERRAFORM_STATE_BUCKET }}" \
+            -backend-config="key=eagleeye/${{ inputs.environment }}/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="dynamodb_table=${{ vars.TERRAFORM_LOCK_TABLE }}" \
+            -backend-config="encrypt=true"
+          terraform fmt -check -recursive
+          terraform validate
+
+      - name: Prepare migration control plane
+        working-directory: infra/terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          if terraform state show aws_ecs_service.api >/dev/null 2>&1; then
+            terraform apply -auto-approve \
+              -target=aws_ecs_cluster.main \
+              -target=aws_ecs_task_definition.migrations
+            echo "DEPLOY_SERVICES=true" >>"${GITHUB_ENV}"
+          else
+            TF_VAR_enable_services=false terraform apply -auto-approve
+            echo "DEPLOY_SERVICES=false" >>"${GITHUB_ENV}"
+          fi
+
+      - name: First deployment handoff
+        if: env.DEPLOY_SERVICES == 'false'
+        working-directory: infra/terraform
+        run: |
+          {
+            echo "### Infrastructure initialized"
+            echo "Populate the endpoint-dependent database and queue secret values, verify connectivity,"
+            echo "then rerun this approved deployment to execute migrations and activate services."
+            echo "- PostgreSQL: $(terraform output -raw postgres_endpoint)"
+            echo "- OpenSearch: $(terraform output -raw opensearch_endpoint)"
+          } >>"${GITHUB_STEP_SUMMARY}"
+
+      - name: Run database migrations
+        if: env.DEPLOY_SERVICES == 'true'
+        id: migrate
+        working-directory: infra/terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          cluster="$(terraform output -raw ecs_cluster_name)"
+          task_definition="$(terraform output -raw migration_task_definition_arn)"
+          subnets="$(terraform output -json private_subnet_ids | jq -r 'join(",")')"
+          security_group="$(terraform output -raw runtime_security_group_id)"
+          task="$(aws ecs run-task \
+            --cluster "${cluster}" \
+            --task-definition "${task_definition}" \
+            --launch-type FARGATE \
+            --network-configuration "awsvpcConfiguration={subnets=[${subnets}],securityGroups=[${security_group}],assignPublicIp=DISABLED}" \
+            --query 'tasks[0].taskArn' --output text)"
+          test "${task}" != "None"
+          aws ecs wait tasks-stopped --cluster "${cluster}" --tasks "${task}"
+          exit_code="$(aws ecs describe-tasks --cluster "${cluster}" --tasks "${task}" \
+            --query 'tasks[0].containers[0].exitCode' --output text)"
+          test "${exit_code}" = "0"
+
+      - name: Provision and verify runtime database principals
+        if: env.DEPLOY_SERVICES == 'true'
+        id: principals
+        working-directory: infra/terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          cluster="$(terraform output -raw ecs_cluster_name)"
+          task_definition="$(terraform output -raw migration_task_definition_arn)"
+          subnets="$(terraform output -json private_subnet_ids | jq -r 'join(",")')"
+          security_group="$(terraform output -raw runtime_security_group_id)"
+          task="$(aws ecs run-task \
+            --cluster "${cluster}" \
+            --task-definition "${task_definition}" \
+            --launch-type FARGATE \
+            --overrides '{"containerOverrides":[{"name":"migrations","command":["principals"]}]}' \
+            --network-configuration "awsvpcConfiguration={subnets=[${subnets}],securityGroups=[${security_group}],assignPublicIp=DISABLED}" \
+            --query 'tasks[0].taskArn' --output text)"
+          test "${task}" != "None"
+          aws ecs wait tasks-stopped --cluster "${cluster}" --tasks "${task}"
+          exit_code="$(aws ecs describe-tasks --cluster "${cluster}" --tasks "${task}" \
+            --query 'tasks[0].containers[0].exitCode' --output text)"
+          test "${exit_code}" = "0"
+
+      - name: Plan and apply production services
+        if: env.DEPLOY_SERVICES == 'true'
+        working-directory: infra/terraform
+        run: |
+          TF_VAR_enable_services=true terraform plan -out=release.tfplan
+          TF_VAR_enable_services=true terraform apply -auto-approve release.tfplan
+
+      - uses: actions/setup-node@v4
+        if: env.DEPLOY_SERVICES == 'true'
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Build investor web application
+        if: env.DEPLOY_SERVICES == 'true'
+        run: |
+          npm ci
+          VITE_API_BASE_URL="https://${{ vars.API_DOMAIN }}" \
+          VITE_OIDC_AUTHORIZATION_URL="${{ vars.OIDC_AUTHORIZATION_URL }}" \
+          VITE_OIDC_TOKEN_URL="${{ vars.OIDC_TOKEN_URL }}" \
+          VITE_OIDC_CLIENT_ID="${{ vars.OIDC_CLIENT_ID }}" \
+          VITE_OIDC_REDIRECT_URI="https://${{ vars.APP_DOMAIN }}" \
+          npm run build --workspace @eagleeye/web
+
+      - name: Publish immutable web assets
+        if: env.DEPLOY_SERVICES == 'true'
+        working-directory: infra/terraform
+        run: |
+          bucket="$(terraform output -raw web_bucket)"
+          distribution="$(terraform output -raw cloudfront_distribution_id)"
+          aws s3 sync ../../apps/web/dist/assets "s3://${bucket}/assets" \
+            --delete --cache-control "public,max-age=31536000,immutable"
+          aws s3 sync ../../apps/web/dist "s3://${bucket}" \
+            --delete --exclude "assets/*" --cache-control "no-cache"
+          aws cloudfront create-invalidation --distribution-id "${distribution}" --paths "/*"
+
+      - name: Wait for services and smoke test
+        if: env.DEPLOY_SERVICES == 'true'
+        working-directory: infra/terraform
+        run: |
+          cluster="$(terraform output -raw ecs_cluster_name)"
+          aws ecs wait services-stable --cluster "${cluster}" \
+            --services api worker search-worker
+          api_url="$(terraform output -raw api_url)"
+          web_url="$(terraform output -raw web_url)"
+          curl --fail --silent --show-error "${api_url}/health/live"
+          curl --fail --silent --show-error "${api_url}/health/ready"
+          curl --fail --silent --show-error "${web_url}/" >/dev/null
+
+      - name: Create deployment evidence
+        if: env.DEPLOY_SERVICES == 'true'
+        working-directory: infra/terraform
+        run: |
+          mkdir -p release-evidence
+          jq -n \
+            --arg environment "${{ inputs.environment }}" \
+            --arg releaseSha "${GITHUB_SHA}" \
+            --arg apiUrl "$(terraform output -raw api_url)" \
+            --arg webUrl "$(terraform output -raw web_url)" \
+            --arg ecsCluster "$(terraform output -raw ecs_cluster_name)" \
+            --arg rdsIdentifier "$(terraform output -raw rds_identifier)" \
+            --arg redisReplicationGroupId "$(terraform output -raw redis_replication_group_id)" \
+            --arg rabbitmqBrokerId "$(terraform output -raw rabbitmq_broker_id)" \
+            --arg opensearchDomainName "$(terraform output -raw opensearch_domain_name)" \
+            --arg drRegion "$(terraform output -raw dr_region)" \
+            --arg drBackupVaultName "$(terraform output -raw dr_backup_vault_name)" \
+            --arg apiLoadBalancerArn "$(terraform output -raw api_load_balancer_arn)" \
+            --arg cloudfrontDistributionId "$(terraform output -raw cloudfront_distribution_id)" \
+            --arg apiImage "${TF_VAR_api_image}" \
+            --arg workerImage "${TF_VAR_worker_image}" \
+            --arg searchWorkerImage "${TF_VAR_search_worker_image}" \
+            --arg migrationImage "${TF_VAR_migration_image}" \
+            '{
+              schemaVersion: 1,
+              environment: $environment,
+              releaseSha: $releaseSha,
+              servicesActivated: true,
+              apiUrl: $apiUrl,
+              webUrl: $webUrl,
+              ecsCluster: $ecsCluster,
+              rdsIdentifier: $rdsIdentifier,
+              redisReplicationGroupId: $redisReplicationGroupId,
+              rabbitmqBrokerId: $rabbitmqBrokerId,
+              opensearchDomainName: $opensearchDomainName,
+              drRegion: $drRegion,
+              drBackupVaultName: $drBackupVaultName,
+              apiLoadBalancerArn: $apiLoadBalancerArn,
+              cloudfrontDistributionId: $cloudfrontDistributionId,
+              images: {
+                api: $apiImage,
+                worker: $workerImage,
+                searchWorker: $searchWorkerImage,
+                migrations: $migrationImage
+              }
+            }' >release-evidence/deployment.json
+
+      - name: Retain deployment evidence
+        if: env.DEPLOY_SERVICES == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-${{ inputs.environment }}-${{ github.sha }}
+          path: infra/terraform/release-evidence/deployment.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Deployment summary
+        if: env.DEPLOY_SERVICES == 'true'
+        working-directory: infra/terraform
+        run: |
+          {
+            echo "### EagleEye ${{ inputs.environment }} deployment"
+            echo "- Release: \`${GITHUB_SHA}\`"
+            echo "- API: $(terraform output -raw api_url)"
+            echo "- Web: $(terraform output -raw web_url)"
+          } >>"${GITHUB_STEP_SUMMARY}"

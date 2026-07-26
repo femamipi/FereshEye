@@ -1,0 +1,129 @@
+name: Staging Validation
+run-name: Staging validation ${{ inputs.release_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Full 40-character SHA deployed to staging
+        required: true
+        type: string
+      confirm:
+        description: Type VALIDATE to confirm
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+
+concurrency:
+  group: staging-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: inputs.confirm == 'VALIDATE'
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 45
+    env:
+      RELEASE_SHA: ${{ inputs.release_sha }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      K6_IMAGE: grafana/k6:1.3.0@sha256:3ddc8b1a33a2c3d8edc6e99b6a762ae36cba08788463458f5e6a7703e14eb77d
+      ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable@sha256:8d387b1a63e3425beef4846e39719f5af2a787753af2d8b6558c6257d7a577a2
+
+    steps:
+      - name: Validate release identifier
+        run: |
+          [[ "${RELEASE_SHA}" =~ ^[0-9a-f]{40}$ ]]
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_sha }}
+
+      - name: Require successful activated staging deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id="$(gh run list --workflow Deploy --commit "${RELEASE_SHA}" \
+            --json conclusion,databaseId,displayTitle \
+            --jq '[.[] | select(
+              .conclusion == "success" and
+              (.displayTitle | startswith("Deploy staging "))
+            )][0].databaseId')"
+          test -n "${run_id}"
+          mkdir -p evidence
+          gh run download "${run_id}" \
+            --name "deployment-staging-${RELEASE_SHA}" \
+            --dir evidence
+          jq -e \
+            --arg sha "${RELEASE_SHA}" \
+            '.environment == "staging" and
+             .releaseSha == $sha and
+             .servicesActivated == true' \
+            evidence/deployment.json >/dev/null
+          {
+            echo "API_BASE_URL=$(jq -r '.apiUrl' evidence/deployment.json)"
+            echo "WEB_BASE_URL=$(jq -r '.webUrl' evidence/deployment.json)"
+          } >>"${GITHUB_ENV}"
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_VALIDATION_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Verify managed-service posture
+        run: |
+          bash ops/production/verify-cloud-posture.sh \
+            evidence/deployment.json \
+            evidence/cloud-posture.json
+
+      - name: Run authenticated load and acceptance gate
+        env:
+          ACCESS_TOKEN: ${{ secrets.STAGING_VALIDATION_CREDENTIAL }}
+        run: |
+          docker run --rm \
+            --volume "${PWD}/ops/production:/scripts:ro" \
+            --volume "${PWD}/evidence:/evidence:rw" \
+            --env ACCESS_TOKEN \
+            --env API_BASE_URL \
+            --env WEB_BASE_URL \
+            --env K6_VUS=25 \
+            --env K6_DURATION=2m \
+            --env MIN_AVAILABILITY=0.999 \
+            --env MAX_P95_MS=1000 \
+            "${K6_IMAGE}" run /scripts/staging-load.js
+
+      - name: Run passive web security baseline
+        run: |
+          docker run --rm \
+            --volume "${PWD}/evidence:/zap/wrk/:rw" \
+            "${ZAP_IMAGE}" zap-baseline.py \
+            -t "${WEB_BASE_URL}" \
+            -m 5 \
+            -I \
+            -J zap-report.json \
+            -r zap-report.html
+
+      - name: Retain staging evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-validation-${{ inputs.release_sha }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Validation summary
+        if: success()
+        run: |
+          {
+            echo "### Staging validation passed"
+            echo "- Release: \`${RELEASE_SHA}\`"
+            echo "- Managed-service posture: passed"
+            echo "- Authenticated availability threshold: 99.9%"
+            echo "- Authenticated API p95 threshold: 1 second"
+            echo "- Passive web security baseline: no failing findings"
+          } >>"${GITHUB_STEP_SUMMARY}"

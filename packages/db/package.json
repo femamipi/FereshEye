@@ -1,0 +1,27 @@
+{
+  "name": "@eagleeye/db",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "lint": "eslint \"src/**/*.ts\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "migrate": "node dist/cli.js up",
+    "migrate:down": "node dist/cli.js down",
+    "seed": "node dist/seed-cli.js",
+    "snapshot:refresh": "node dist/operations-cli.js snapshot:refresh",
+    "partitions:ensure": "node dist/operations-cli.js partitions:ensure",
+    "test:live": "vitest run --no-file-parallelism"
+  },
+  "dependencies": {
+    "pg": "8.13.1"
+  },
+  "devDependencies": {
+    "vitest": "4.1.10",
+    "@types/pg": "8.11.11"
+  }
+}

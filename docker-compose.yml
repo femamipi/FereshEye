@@ -1,0 +1,166 @@
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_USER: eagleeye
+      POSTGRES_PASSWORD: eagleeye
+      POSTGRES_DB: eagleeye
+    ports:
+      - '5432:5432'
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U eagleeye -d eagleeye']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - '6379:6379'
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  opensearch:
+    image: opensearchproject/opensearch:2.15.0
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: 'true'
+      OPENSEARCH_JAVA_OPTS: '-Xms512m -Xmx512m'
+    ports:
+      - '9200:9200'
+      - '9600:9600'
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    healthcheck:
+      test: ['CMD-SHELL', 'curl -fsS http://localhost:9200 >/dev/null || exit 1']
+      interval: 20s
+      timeout: 10s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: eagleeye
+      RABBITMQ_DEFAULT_PASS: eagleeye
+    ports:
+      - '5672:5672'
+      - '15672:15672'
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  acquisition-worker:
+    profiles: ['runtime']
+    image: eagleeye-worker:local
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: ${WORKER_DATABASE_URL:-postgres://eagleeye_worker:eagleeye_worker@postgres:5432/eagleeye}
+      QUEUE_URL: amqp://eagleeye:eagleeye@rabbitmq:5672
+      WORKER_ID: docker-worker-1
+      LOG_LEVEL: info
+      WORKER_HEALTH_PORT: 8081
+      GIS_BATCH_SIZE: ${GIS_BATCH_SIZE:-250}
+      GIS_LEASE_SECONDS: ${GIS_LEASE_SECONDS:-300}
+      AGENT_BATCH_SIZE: ${AGENT_BATCH_SIZE:-100}
+      AGENT_CONCURRENCY: ${AGENT_CONCURRENCY:-8}
+      AGENT_LEASE_SECONDS: ${AGENT_LEASE_SECONDS:-300}
+    ports:
+      - '8081:8081'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    stop_grace_period: 10m
+
+  search-worker:
+    profiles: ['search-runtime']
+    image: eagleeye-search-worker:local
+    build:
+      context: .
+      dockerfile: Dockerfile.search-worker
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: ${SEARCH_DATABASE_URL:-postgres://eagleeye_search_worker:eagleeye_search_worker@postgres:5432/eagleeye}
+      OPENSEARCH_URL: http://opensearch:9200
+      REDIS_URL: redis://redis:6379
+      SEARCH_WORKER_ID: docker-search-worker-1
+      SEARCH_HEALTH_PORT: 8082
+    ports:
+      - '8082:8082'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    stop_grace_period: 30s
+
+  prometheus:
+    profiles: ['observability']
+    image: prom/prometheus:v2.54.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+    ports:
+      - '9090:9090'
+    volumes:
+      - ./ops/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./ops/monitoring/alert-rules.yml:/etc/prometheus/rules/eagleeye.yml:ro
+      - prometheus-data:/prometheus
+    restart: unless-stopped
+
+  grafana:
+    profiles: ['observability']
+    image: grafana/grafana:11.2.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-local-development-only}
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+      GF_AUTH_ANONYMOUS_ENABLED: 'false'
+    ports:
+      - '3001:3000'
+    volumes:
+      - ./ops/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./ops/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  opensearch-data:
+  rabbitmq-data:
+  prometheus-data:
+  grafana-data:

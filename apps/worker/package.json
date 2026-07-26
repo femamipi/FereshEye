@@ -1,0 +1,33 @@
+{
+  "name": "@eagleeye/worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "replay": "node dist/replay.js",
+    "prebuild": "npm run build --workspace @eagleeye/acquisition && npm run build --workspace @eagleeye/normalization && npm run build --workspace @eagleeye/orchestration && npm run build --workspace @eagleeye/gis && npm run build --workspace @eagleeye/agent",
+    "build": "tsc -p tsconfig.json",
+    "lint": "eslint \"src/**/*.ts\"",
+    "pretypecheck": "npm run build --workspace @eagleeye/acquisition && npm run build --workspace @eagleeye/normalization && npm run build --workspace @eagleeye/orchestration && npm run build --workspace @eagleeye/gis && npm run build --workspace @eagleeye/agent",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@eagleeye/agent": "0.1.0",
+    "@eagleeye/acquisition": "0.1.0",
+    "@eagleeye/normalization": "0.1.0",
+    "@eagleeye/orchestration": "0.1.0",
+    "@eagleeye/gis": "0.1.0",
+    "pg": "8.13.1",
+    "pino": "^9.3.2",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.12",
+    "@types/pg": "8.11.11",
+    "tsx": "^4.16.2",
+    "vitest": "4.1.10"
+  }
+}

@@ -1,0 +1,1 @@
+DROP TABLE IF EXISTS property_environmental_risks, environmental_sites, property_hazard_exposures, hazard_zones, property_flood_risk, flood_zones, property_crime_statistics, crime_incidents, property_school_assignments, school_ratings, school_attendance_zones, schools, neighborhood_statistics, property_neighborhoods, neighborhoods CASCADE;

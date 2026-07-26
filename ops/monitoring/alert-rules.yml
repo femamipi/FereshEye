@@ -1,0 +1,49 @@
+groups:
+  - name: eagleeye-service-slos
+    rules:
+      - alert: EagleEyeApiUnavailable
+        expr: up{job="eagleeye-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: EagleEye API is unavailable
+      - alert: EagleEyeApiHighErrorRate
+        expr: |
+          sum(rate(eagleeye_api_http_requests_total{status_class="5xx"}[5m]))
+          /
+          clamp_min(sum(rate(eagleeye_api_http_requests_total[5m])), 0.001) > 0.01
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: API error rate exceeds the 99.9% availability budget
+      - alert: EagleEyeApiHighLatency
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(eagleeye_api_http_request_duration_seconds_bucket[5m]))
+          ) > 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: API p95 latency exceeds one second
+      - alert: EagleEyeWorkerNotReady
+        expr: |
+          eagleeye_worker_ready == 0
+          or on (job, instance) up{job=~"eagleeye-(worker|search-worker)"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: A durable processing worker is not ready
+      - alert: EagleEyeBackupStale
+        expr: |
+          time() - max(eagleeye_backup_last_success_unixtime) > 90000
+          or absent(eagleeye_backup_last_success_unixtime)
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: No successful PostgreSQL backup has been observed in 25 hours

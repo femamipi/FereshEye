@@ -1,0 +1,29 @@
+{
+  "name": "@eagleeye/search-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "reindex": "node dist/reindex.js",
+    "prebuild": "npm run build --workspace @eagleeye/search",
+    "build": "tsc -p tsconfig.json",
+    "lint": "eslint \"src/**/*.ts\"",
+    "pretypecheck": "npm run build --workspace @eagleeye/search",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "pretest": "npm run build --workspace @eagleeye/search",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@eagleeye/search": "0.1.0",
+    "pg": "8.13.1",
+    "pino": "^9.3.2",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/pg": "8.11.11",
+    "tsx": "^4.16.2",
+    "vitest": "4.1.10"
+  }
+}

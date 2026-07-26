@@ -1,0 +1,154 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_USER: eagleeye
+          POSTGRES_PASSWORD: eagleeye
+          POSTGRES_DB: eagleeye
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U eagleeye -d eagleeye"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      rabbitmq:
+        image: rabbitmq:3.13-management-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: eagleeye
+          RABBITMQ_DEFAULT_PASS: eagleeye
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      opensearch:
+        image: opensearchproject/opensearch:2.15.0
+        env:
+          discovery.type: single-node
+          DISABLE_SECURITY_PLUGIN: 'true'
+          OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+        ports:
+          - 9200:9200
+        options: >-
+          --health-cmd "curl -fsS http://localhost:9200"
+          --health-interval 20s
+          --health-timeout 10s
+          --health-retries 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate CycloneDX SBOM
+        run: npm sbom --sbom-format cyclonedx > eagleeye-sbom.cdx.json
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: eagleeye-sbom
+          path: eagleeye-sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Check formatting
+        run: npm run format
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Live PostGIS integration
+        run: npm run test:live
+        env:
+          RUN_DB_INTEGRATION: '1'
+          RUN_QUEUE_INTEGRATION: '1'
+          RUN_SEARCH_INTEGRATION: '1'
+          RUN_ML_INTEGRATION: '1'
+          RUN_AGENT_INTEGRATION: '1'
+          RUN_API_INTEGRATION: '1'
+          DATABASE_URL: postgres://eagleeye:eagleeye@localhost:5432/eagleeye
+          QUEUE_URL: amqp://eagleeye:eagleeye@localhost:5672
+          REDIS_URL: redis://localhost:6379
+          OPENSEARCH_URL: http://localhost:9200
+
+      - name: Build
+        run: npm run build
+
+      - name: Build API container
+        run: docker build -f Dockerfile.api -t eagleeye-api:ci .
+
+      - name: Build worker container
+        run: docker build -f Dockerfile.worker -t eagleeye-worker:ci .
+
+      - name: Build search worker container
+        run: docker build -f Dockerfile.search-worker -t eagleeye-search-worker:ci .
+
+      - name: Build migration container
+        run: docker build -f Dockerfile.migrations -t eagleeye-migrations:ci .
+
+      - name: Build web container
+        run: |
+          docker build \
+            --build-arg VITE_API_BASE_URL=http://localhost:4000 \
+            --build-arg VITE_OIDC_AUTHORIZATION_URL=https://identity.eagleeye.local/authorize \
+            --build-arg VITE_OIDC_EXCHANGE_ENDPOINT=http://localhost:4000/auth/exchange \
+            --build-arg VITE_OIDC_CLIENT_ID=eagleeye-ci \
+            --build-arg VITE_OIDC_REDIRECT_URI=http://localhost:8080/auth/callback \
+            -f Dockerfile.web -t eagleeye-web:ci .
+
+      - name: Verify non-root runtime images
+        run: |
+          test -n "$(docker image inspect --format '{{.Config.User}}' eagleeye-api:ci)"
+          test -n "$(docker image inspect --format '{{.Config.User}}' eagleeye-worker:ci)"
+          test -n "$(docker image inspect --format '{{.Config.User}}' eagleeye-search-worker:ci)"
+          test -n "$(docker image inspect --format '{{.Config.User}}' eagleeye-migrations:ci)"
+          test -n "$(docker image inspect --format '{{.Config.User}}' eagleeye-web:ci)"
+
+      - name: Verify API runtime dependency closure
+        run: |
+          docker run --rm --env NODE_ENV=development --entrypoint node eagleeye-api:ci \
+            -e "import('./apps/api/dist/tracing.js')"
+
+      - name: Security audit
+        run: npm run security:audit
